@@ -110,19 +110,19 @@ Make a shortcut or panel button that runs the command `kbd-breathe`. For example
 
 ## Windows users
 
-**Short answer: this tool does not work on Windows, and right now there is no safe way to get this effect on Windows that we can recommend.**
+**Short answer: there is an experimental Windows path — the safe way, with no security toggles — but it hasn't been verified on a real Windows machine yet. See [windows/README.md](windows/README.md).**
 
-**Why not?** To start the breathing glow, the tool flips a tiny hidden switch inside the laptop's controller chip. On Linux, the free `acpi_call` add-on lets a program reach that switch. Windows has no safe built-in way to do the same:
+**How it works on Windows.** To start the glow, something has to flip a tiny switch inside the laptop's controller chip. On Linux the free `acpi_call` add-on reaches it. Windows has no built-in equivalent, and the usual "poke the hardware" drivers are blocked by Windows for good reason. The way around that is **[PawnIO](https://pawnio.eu/)** — a Microsoft‑signed, HVCI‑compatible kernel helper that LibreHardwareMonitor, FanControl and OpenRGB already rely on. It runs small, reviewable modules instead of giving unlimited access. We ship one such module that maps **only** the keyboard controller's mailbox and flips exactly that one switch, plus a PowerShell script to drive it. No "disable Memory Integrity", no blocklisted driver.
 
-- ASUS's own Windows driver (the one MyASUS and Armoury Crate use) only accepts a fixed list of commands, and this switch isn't one of them.
-- The only other route is a low-level "poke anything in the hardware" tool. Windows blocks most of those drivers on purpose, because malware abuses them. Turning that protection off just to make a light breathe isn't worth the risk, so we don't recommend it.
+It's marked experimental because the author's test laptop runs Linux, so the Windows code was written from the firmware but not yet run on Windows. If you have a V3607VU on Windows, trying it and reporting back is the most useful help we could get.
 
-**What you can do on Windows:**
+**Also worth knowing on Windows:**
 
-1. **Check your ASUS app.** Open MyASUS or Armoury Crate and look for keyboard lighting options. If yours shows a "breathing" effect, use it. That's the official way.
-2. **Enjoy it at startup and shutdown.** Your laptop already plays this exact animation every time it turns on or off.
-3. **Dual-boot?** If you also have Linux installed on the same laptop, install this tool there.
-4. **Are you a developer?** If you find a safe way to do this on Windows, please [open an issue](https://github.com/azhaarxd/asus-kbd-breathe/issues). The technical details are in [How it works](#how-it-works).
+1. **Check your ASUS app.** MyASUS / Armoury Crate may already offer a "breathing" effect — the official, zero‑effort route if yours has it.
+2. **It already plays at startup and shutdown.** Same animation, every power cycle.
+3. **Dual‑boot?** If Linux is also installed on the laptop, the Linux tool above just works.
+
+Full setup, the build/signing details, and the safety reasoning are in **[windows/README.md](windows/README.md)**.
 
 ---
 
@@ -162,6 +162,7 @@ For the curious and for developers.
 - The laptop's ACPI tables provide `\_SB.PC00.LPCB.EC0.RRAM` / `WRAM` methods that read and write EC RAM. The `acpi_call` kernel module lets root call them.
 - `asus-kbd-breathe start` checks that the flags byte and phase are idle (0). It then sets bit 3 and confirms that the phase counter is moving. `stop` clears bit 3, leaves any other bits alone, and waits for the firmware to return to the normal level.
 - A systemd service (`asus-kbd-breathe.service`) runs the helper as root. It's stopped automatically before sleep and shutdown. A polkit rule lets the person at the laptop start and stop **only this service**, without a password. That's how `kbd-breathe` and panel buttons work without `sudo`.
+- On this board the EC isn't on the legacy 0x62/0x66 ports — `RRAM`/`WRAM` drive a memory‑mapped mailbox at physical `0xFE0D0700` (`CDT2`=addr low, `CDT1`=addr high, `CDT3`=data, `CMD1`=0x80 read / 0x81 write, `ESEM`=0x0F doorbell, result in `EDA1`). The Windows module in [`windows/`](windows/) replays that same mailbox handshake through PawnIO. See [windows/README.md](windows/README.md).
 
 Files installed:
 
