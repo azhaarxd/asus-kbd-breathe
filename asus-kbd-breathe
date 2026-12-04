@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -IB
+"""Turn the hidden firmware "breathing" effect of an ASUS keyboard light on or off.
+
+ASUS laptops slowly fade the keyboard light in and out at boot and shutdown.
+That animation lives in the embedded controller (EC), the small chip that runs
+the keyboard, fans and battery. This helper flips the EC's own breathing switch,
+so the animation you see is the real firmware one.
+
+It must run as root. Normally asus-kbd-breathe.service runs it for you, so
+you only need the `kbd-breathe` command or a panel button.
+
+    asus-kbd-breathe start    turn breathing on
+    asus-kbd-breathe stop     turn breathing off (back to the normal level)
+    asus-kbd-breathe status   show the laptop model and the current state
+
+It talks to the EC through the acpi_call kernel module, and it only changes
+anything on a laptop and firmware version listed in MODELS below.
+"""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.0"
+DMI = Path("/sys/class/dmi/id")
+BRIDGE = Path("/proc/acpi/call")
+MODULE = Path("/sys/module/acpi_call")
+LOCK = Path("/run/asus-kbd-breathe.lock")
+ISSUES = "https://github.com/azhaarxd/asus-kbd-breathe/issues"
+
+# Every entry here has been tested on real hardware. EC addresses can change
+# between models and even between firmware versions, so the match is exact.
+# Key: (board_name, bios_version, ec_firmware_release) from /sys/class/dmi/id.
+MODELS = {
+    ("V3607VU", "V3607VU.304", "3.19"): {
+        "name": "ASUS Vivobook 16 (V3607VU), BIOS 304, EC 3.19",
+        "ec": r"\_SB.PC00.LPCB.EC0",
+        "flags": 0x90C6,     # lighting-effect flags; the breathing switch is bit 3
+        "phase": 0x90C7,     # position in the breathing cycle: 0-179, about 50 ms a step
+        "level": 0x9042,     # normal keyboard level, 0-3
+        "pulse_bit": 0x08,
+    },
+}
+
+
+class Failure(Exception):
+    """A problem the user should read; printed without a traceback."""
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def identity():
+    values = []
+    for attr in ("board_name", "bios_version", "ec_firmware_release"):
+        try:
+            values.append((DMI / attr).read_text().strip())
+        except OSError:
+            values.append("unknown")
+    return tuple(values)
+
+
+def supported_model():
+    model = MODELS.get(identity())
+    if model is None:
+        board, bios, ec = identity()
+        raise Failure(
+            f"This laptop is not on the tested list yet (board {board}, BIOS {bios}, EC {ec}).\n"
+            f"Nothing was changed. To ask for support, open an issue with these values: {ISSUES}")
+    return model
+
+
+@contextmanager
+def locked():
+    with LOCK.open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def acpi_bridge():
+    """Load acpi_call if needed, and unload it again if we were the ones who loaded it."""
+    loaded_here = False
+    if not MODULE.exists():
+        result = subprocess.run(["modprobe", "acpi_call"], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise Failure(
+                "Could not load the acpi_call kernel module. Install it first:\n"
+                "  Arch: sudo pacman -S acpi_call   (other kernels: acpi_call-dkms)\n"
+                "  Debian/Ubuntu: sudo apt install acpi-call-dkms\n"
+                f"modprobe said: {result.stderr.strip()}")
+        loaded_here = True
+    try:
+        yield
+    finally:
+        if loaded_here:
+            subprocess.run(["modprobe", "-r", "acpi_call"], check=False)
+
+
+class EC:
+    def __init__(self, model):
+        self.path = model["ec"]
+
+    def _call(self, method, *args):
+        request = f"{self.path}.{method} {' '.join(hex(a) for a in args)}\n".encode("ascii")
+        with BRIDGE.open("wb", buffering=0) as out:
+            if out.write(request) != len(request):
+                raise Failure("Incomplete request to the embedded controller.")
+        response = BRIDGE.read_bytes().split(b"\0", 1)[0].strip()
+        if not response.startswith(b"0x"):
+            raise Failure(f"The firmware rejected {method}: {response.decode(errors='replace')}")
+        return int(response, 16)
+
+    def read(self, address):
+        value = self._call("RRAM", address)
+        if not 0 <= value <= 0xFF:
+            raise Failure(f"The embedded controller returned {value:#x} for {address:#x}.")
+        return value
+
+    def write(self, address, value):
+        if self._call("WRAM", address, value) != 1:
+            raise Failure(f"The embedded controller did not accept the write to {address:#x}.")
+
+
+def start(ec, model):
+    bit = model["pulse_bit"]
+    flags, phase = ec.read(model["flags"]), ec.read(model["phase"])
+    if flags & bit:
+        say("Breathing is already on.")
+        return
+    if flags or phase:
+        # The firmware is running one of its own effects (for example the
+        # shutdown fade). Leave it alone.
+        raise Failure(f"The firmware is busy with its own light effect (flags {flags:#04x}, "
+                      f"phase {phase}). Nothing was changed; try again in a few seconds.")
+    ec.write(model["flags"], flags | bit)
+    if not ec.read(model["flags"]) & bit:
+        raise Failure("The firmware did not keep the breathing switch on.")
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        time.sleep(0.03)
+        if ec.read(model["phase"]) != phase:
+            say("Breathing on.")
+            return
+    stop(ec, model)
+    raise Failure("The breathing effect did not start, so it was switched back off.")
+
+
+def stop(ec, model):
+    bit = model["pulse_bit"]
+    flags = ec.read(model["flags"])
+    if flags & bit:
+        ec.write(model["flags"], flags & ~bit)
+        if ec.read(model["flags"]) & bit:
+            raise Failure("The firmware did not turn the breathing switch off.")
+    # The firmware puts the cycle back to its start and restores the normal level.
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if ec.read(model["phase"]) == 0:
+            say("Breathing off.")
+            return
+        time.sleep(0.05)
+    say("Breathing off. The firmware is still finishing its own light effect.")
+
+
+def status():
+    board, bios, ec_version = identity()
+    model = MODELS.get((board, bios, ec_version))
+    if model is None:
+        say(f"Laptop:  board {board}, BIOS {bios}, EC {ec_version}")
+        say("Support: not tested yet, so this tool will not change anything here.")
+        say(f"         Want it supported? Open an issue with the line above: {ISSUES}")
+        return 3
+    say(f"Laptop:    {model['name']} (supported)")
+    if os.geteuid() != 0:
+        say("Run with sudo to read the keyboard state.")
+        return 0
+    with locked(), acpi_bridge():
+        ec = EC(model)
+        flags, level = ec.read(model["flags"]), ec.read(model["level"])
+    say(f"Breathing: {'on' if flags & model['pulse_bit'] else 'off'}")
+    say(f"Level:     {level} of 3")
+    if flags & ~model["pulse_bit"]:
+        say(f"Note:      the firmware is running its own light effect (flags {flags:#04x}).")
+    return 0
+
+
+def main():
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    command = sys.argv[1] if len(sys.argv) == 2 else ""
+    if command in ("-h", "--help", ""):
+        say(__doc__.strip())
+        return 0 if command else 2
+    if command in ("-V", "--version"):
+        say(VERSION)
+        return 0
+    if command == "status":
+        return status()
+    if command not in ("start", "stop"):
+        say(f"Unknown command: {command}. Use start, stop or status.")
+        return 2
+    if os.geteuid() != 0:
+        say("This needs root. Use `kbd-breathe on` / `kbd-breathe off` instead.")
+        return 1
+    model = supported_model()
+    with locked(), acpi_bridge():
+        (start if command == "start" else stop)(EC(model), model)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failure as problem:
+        print(problem, file=sys.stderr, flush=True)
+        sys.exit(1)

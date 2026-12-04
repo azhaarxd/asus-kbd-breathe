@@ -1,0 +1,27 @@
+#!/bin/sh
+# kbd-breathe: turn the ASUS keyboard breathing effect on or off, no sudo needed.
+# It starts or stops asus-kbd-breathe.service; a polkit rule lets the person
+# sitting at the laptop do that without a password.
+unit=asus-kbd-breathe.service
+
+is_on() { systemctl is-active --quiet "$unit"; }
+
+case "${1:-toggle}" in
+on) systemctl start "$unit" ;;
+off) systemctl stop "$unit" ;;
+toggle) if is_on; then systemctl stop "$unit"; else systemctl start "$unit"; fi ;;
+status) if is_on; then echo on; else echo off; fi ;;
+-h | --help)
+	echo "usage: kbd-breathe [on|off|toggle|status]   (no argument = toggle)"
+	exit 0
+	;;
+*)
+	echo "usage: kbd-breathe [on|off|toggle|status]" >&2
+	exit 2
+	;;
+esac
+result=$?
+if [ "$result" -ne 0 ] && [ "${1:-toggle}" != status ]; then
+	echo "kbd-breathe: that didn't work. See why with: journalctl -u $unit -n 5" >&2
+fi
+exit "$result"

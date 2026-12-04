@@ -1,0 +1,16 @@
+[Unit]
+Description=ASUS keyboard breathing effect (firmware animation)
+Documentation=https://github.com/azhaarxd/asus-kbd-breathe
+# Switch the effect off before sleep so the firmware's own sleep and wake
+# lighting works as usual. Shutdown is handled by the default dependencies.
+Conflicts=sleep.target
+Before=sleep.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/asus-kbd-breathe start
+ExecStop=/usr/bin/python3 -IB /usr/local/libexec/asus-kbd-breathe stop
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

@@ -1,0 +1,11 @@
+// Let the person sitting at the laptop turn the keyboard breathing effect on
+// and off without a password. This covers only asus-kbd-breathe.service, and
+// only starting and stopping it.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "asus-kbd-breathe.service" &&
+        (action.lookup("verb") == "start" || action.lookup("verb") == "stop") &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});
