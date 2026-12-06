@@ -129,6 +129,7 @@ Good to know:
 - Each level step takes about 0.75 s, so bright → off takes about 2 s. The firmware sets that speed.
 - Press Fn+F4 again during a fade and it simply turns toward the new level from where it is.
 - While breathing is on, Fn+F4 presses don't fade (the breathing keeps going). Turn breathing off and the light settles at the level you picked.
+- It's very light: about 7.4 MB of RAM and practically no CPU (see [Does it slow down my laptop?](#questions)).
 - To see what it's doing: `journalctl -u asus-kbd-fade -f`, then press Fn+F4.
 - Want to check it on your laptop first? `sudo /usr/local/libexec/asus-kbd-breathe probe-fade` measures the timing and the glow curve (about 25 s; the light changes during it, then goes back to how it was).
 
@@ -167,6 +168,18 @@ This removes everything the installer added. You can also remove `acpi_call` wit
 ## Questions
 
 **Is it safe?** It only flips the same switch the laptop's own firmware uses for its startup and shutdown glow. It checks that the firmware isn't busy first, checks that the change worked, and turns the effect off again before sleep and shutdown. On laptops it doesn't know, it changes nothing. As with any low-level tool, use it at your own risk (see the license).
+
+**Does it slow down my laptop or drain the battery?** No, you won't notice anything. Measured on the V3607VU (12 cores, 16 GB RAM):
+
+| | Cost |
+|---|---|
+| Breathing effect | **0 % CPU.** The keyboard chip animates it by itself; nothing runs on your computer. |
+| Fade service, idle (almost all the time) | **About 7.4 MB of RAM**, 0.002 % of one CPU core, one tiny wake-up per second. |
+| Fade service, during a fade (about 1–2 s per Fn+F4 press) | About 30 ms of CPU time in total, roughly 2–3 % of one core while it runs. |
+| Games, video, GPU | No effect. Nothing touches the graphics or the display. |
+| Startup and sleep | No noticeable delay. |
+
+If you don't want the fades, leave `asus-kbd-fade` switched off and nothing runs in the background at all.
 
 **Can I change the speed or the brightness of the breathing?** No. The firmware decides both. One breath is about 9 seconds, from fully off to fully bright.
 
