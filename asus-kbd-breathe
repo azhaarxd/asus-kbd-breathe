@@ -1,35 +1,46 @@
 #!/usr/bin/python3 -IB
-"""Turn the hidden firmware "breathing" effect of an ASUS keyboard light on or off.
+"""Turn the hidden firmware "breathing" effect of an ASUS keyboard light on or off,
+and fade the light smoothly when Fn+F4 changes its level.
 
 ASUS laptops slowly fade the keyboard light in and out at boot and shutdown.
 That animation lives in the embedded controller (EC), the small chip that runs
 the keyboard, fans and battery. This helper flips the EC's own breathing switch,
 so the animation you see is the real firmware one.
 
-It must run as root. Normally asus-kbd-breathe.service runs it for you, so
-you only need the `kbd-breathe` command or a panel button.
+It must run as root. Normally the systemd services run it for you, so you only
+need the `kbd-breathe` command or a panel button.
 
-    asus-kbd-breathe start    turn breathing on
-    asus-kbd-breathe stop     turn breathing off (back to the normal level)
-    asus-kbd-breathe status   show the laptop model and the current state
+    asus-kbd-breathe start        turn breathing on
+    asus-kbd-breathe stop         turn breathing off (back to the normal level)
+    asus-kbd-breathe status       show the laptop model and the current state
+    asus-kbd-breathe probe-fade   measure the fade timing on this laptop (about 20 s)
+    asus-kbd-breathe fade-daemon  fade every Fn+F4 level change (asus-kbd-fade.service)
+    asus-kbd-breathe fade-clean   undo a fade that was cut short
 
 It talks to the EC through the acpi_call kernel module, and it only changes
 anything on a laptop and firmware version listed in MODELS below.
 """
 from contextlib import contextmanager
+import errno
 import fcntl
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DMI = Path("/sys/class/dmi/id")
 BRIDGE = Path("/proc/acpi/call")
 MODULE = Path("/sys/module/acpi_call")
 LOCK = Path("/run/asus-kbd-breathe.lock")
+LED = Path("/sys/class/leds/asus::kbd_backlight")
+FADE_MARK = Path("/run/asus-kbd-fade.active")
 ISSUES = "https://github.com/azhaarxd/asus-kbd-breathe/issues"
+TICK = 0.05        # the firmware moves the breathing cycle one step about every 50 ms
+CYCLE = 180        # steps in one breathing cycle
 
 # Every entry here has been tested on real hardware. EC addresses can change
 # between models and even between firmware versions, so the match is exact.
@@ -40,8 +51,22 @@ MODELS = {
         "ec": r"\_SB.PC00.LPCB.EC0",
         "flags": 0x90C6,     # lighting-effect flags; the breathing switch is bit 3
         "phase": 0x90C7,     # position in the breathing cycle: 0-179, about 50 ms a step
-        "level": 0x9042,     # normal keyboard level, 0-3
+        "level": 0x9042,     # normal keyboard level, 0-3 (set by the kernel; never written here)
         "pulse_bit": 0x08,
+        # What the light shows (only read, never written). The light is on EC
+        # pin A6. For brightness 1-254 the pin runs as PWM (mode 0x00) with
+        # the duty at 0x1808; for 0 and 255 it is a plain output (mode 0x40)
+        # that is on when bit 6 of 0x1601 is set.
+        "duty": 0x1808,
+        "pin_mode": 0x1616,
+        "pin_out": 0x1601,
+        "pin_bit": 0x40,
+        "level_duty": (0, 85, 168, 255),   # the EC's brightness for levels 0-3
+        # Where each level's brightness sits on the breathing curve. Steps 0-45
+        # rise from 0 to 255; steps 135-180 fall from 255 back to 0.
+        # `probe-fade` measures these on the real laptop.
+        "fade_rise": (0, 15, 30, 45),
+        "fade_fall": (180, 165, 150, 135),
     },
 }
 
@@ -81,19 +106,24 @@ def locked():
         yield
 
 
+def load_acpi_call():
+    """Load acpi_call if it isn't loaded. Returns True if this call loaded it."""
+    if MODULE.exists():
+        return False
+    result = subprocess.run(["modprobe", "acpi_call"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failure(
+            "Could not load the acpi_call kernel module. Install it first:\n"
+            "  Arch: sudo pacman -S acpi_call   (other kernels: acpi_call-dkms)\n"
+            "  Debian/Ubuntu: sudo apt install acpi-call-dkms\n"
+            f"modprobe said: {result.stderr.strip()}")
+    return True
+
+
 @contextmanager
 def acpi_bridge():
     """Load acpi_call if needed, and unload it again if we were the ones who loaded it."""
-    loaded_here = False
-    if not MODULE.exists():
-        result = subprocess.run(["modprobe", "acpi_call"], capture_output=True, text=True)
-        if result.returncode != 0:
-            raise Failure(
-                "Could not load the acpi_call kernel module. Install it first:\n"
-                "  Arch: sudo pacman -S acpi_call   (other kernels: acpi_call-dkms)\n"
-                "  Debian/Ubuntu: sudo apt install acpi-call-dkms\n"
-                f"modprobe said: {result.stderr.strip()}")
-        loaded_here = True
+    loaded_here = load_acpi_call()
     try:
         yield
     finally:
@@ -125,6 +155,8 @@ class EC:
         if self._call("WRAM", address, value) != 1:
             raise Failure(f"The embedded controller did not accept the write to {address:#x}.")
 
+
+# --- Breathing ---------------------------------------------------------------
 
 def start(ec, model):
     bit = model["pulse_bit"]
@@ -189,6 +221,305 @@ def status():
     return 0
 
 
+# --- Fades on level changes --------------------------------------------------
+#
+# When Fn+F4 changes the level, the kernel writes the new level and the EC
+# normally jumps straight to its brightness. The EC skips that jump while the
+# breathing bit is set, and the breathing cycle passes through every brightness
+# from 0 to 255 and back. So a fade is a slice of that cycle: start the cycle at
+# the old level's brightness, set the breathing bit, and clear it again once the
+# cycle reaches the new level's brightness. The EC then holds the new level at
+# that same brightness, so the end of the fade has no jump.
+
+def interpolate(points, x):
+    """Piecewise-linear y(x) through (x, y) points sorted by x, clamped at both ends."""
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
+
+
+def fade_plan(model, duty_now, level_to):
+    """The slice of the breathing cycle from brightness duty_now to level_to.
+
+    Returns (first_step, last_step, rising)."""
+    duties = model["level_duty"]
+    rising = duties[level_to] >= duty_now
+    steps = model["fade_rise"] if rising else model["fade_fall"]
+    first = round(interpolate(sorted(zip(duties, steps)), duty_now))
+    return first, steps[level_to], rising
+
+
+def curve_duty(model, step, rising):
+    """The brightness at a step of the rising or falling half of the cycle."""
+    steps = model["fade_rise"] if rising else model["fade_fall"]
+    return interpolate(sorted(zip(steps, model["level_duty"])), step)
+
+
+def light_output(ec, model):
+    """The brightness the keyboard light shows right now, 0-255."""
+    if ec.read(model["pin_mode"]) & 0x40:
+        return 255 if ec.read(model["pin_out"]) & model["pin_bit"] else 0
+    return ec.read(model["duty"])
+
+
+def end_fade(ec, model):
+    """Clear the breathing bit after a fade and leave the cycle at its start."""
+    bit = model["pulse_bit"]
+    flags = ec.read(model["flags"])
+    if flags & bit:
+        ec.write(model["flags"], flags & ~bit)
+        flags = ec.read(model["flags"])
+        if flags & bit:
+            raise Failure("The firmware did not turn the fade off.")
+    FADE_MARK.unlink(missing_ok=True)
+    if flags:
+        return  # the firmware started one of its own effects; leave its cycle alone
+    deadline = time.monotonic() + 0.2
+    while ec.read(model["phase"]) != 0:
+        if time.monotonic() > deadline:
+            ec.write(model["phase"], 0)
+            return
+        time.sleep(0.02)
+
+
+def fade_to(ec, model, level_to, duty_from=None, next_level=lambda: None,
+            on_locked=None, should_stop=lambda: False, trace=None, pressed_at=None):
+    """Fade the light from brightness duty_from (default: what it shows now)
+    to level_to's brightness.
+
+    next_level() returns a newer target level if the key was pressed again.
+    Returns a line for the log, or None when the light belongs to the breathing
+    effect or a firmware effect and was left alone."""
+    bit = model["pulse_bit"]
+    flags = ec.read(model["flags"])
+    if flags:
+        return None
+    shown = light_output(ec, model)
+    if duty_from is None:
+        duty_from = shown
+    first, last_step, rising = fade_plan(model, duty_from, level_to)
+    if first == last_step:
+        return f"level {level_to}: no fade needed (brightness already {duty_from})"
+    began = time.monotonic()
+    timed_out = False
+    FADE_MARK.touch(mode=0o600)
+    try:
+        ec.write(model["phase"], first % CYCLE)
+        ec.write(model["flags"], flags | bit)
+        armed = time.monotonic()
+        if ec.read(model["phase"]) not in (first % CYCLE, (first + 1) % CYCLE):
+            ec.write(model["phase"], first % CYCLE)  # the firmware reset it just before the bit
+        if on_locked:
+            on_locked()
+        position, seen = first, first % CYCLE
+        deadline = time.monotonic() + (last_step - first) * TICK + 1.0
+        while position < last_step and not should_stop():
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            newer = next_level()
+            if newer is not None and newer != level_to:
+                # Pressed again mid-fade: carry on from the brightness shown now.
+                duty = round(curve_duty(model, position, rising))
+                level_to = newer
+                first, last_step, rising = fade_plan(model, duty, level_to)
+                ec.write(model["phase"], first % CYCLE)
+                position, seen = first, first % CYCLE
+                deadline = time.monotonic() + (last_step - first) * TICK + 1.0
+                continue
+            time.sleep(0.01)
+            phase = ec.read(model["phase"])
+            position += (phase - seen) % CYCLE
+            seen = phase
+            if trace:
+                trace(light_output(ec, model))
+    finally:
+        end_fade(ec, model)
+    took = time.monotonic() - began
+    line = (f"faded {'up' if rising else 'down'} to level {level_to}: brightness "
+            f"{duty_from} -> {model['level_duty'][level_to]} in {took:.2f} s")
+    if timed_out:
+        line += " (timed out)"
+    if pressed_at is not None:
+        line += f"; started {(armed - pressed_at) * 1000:.1f} ms after the key press"
+    if shown != duty_from:
+        line += f"; the light had already jumped to {shown} before the fade began"
+    return line
+
+
+def fade_clean(ec, model):
+    if FADE_MARK.exists():
+        end_fade(ec, model)
+
+
+def pressed_level(fd):
+    """The level the key press selected, from brightness_hw_changed."""
+    try:
+        return int(os.pread(fd, 16, 0).strip())
+    except ValueError:
+        return None
+    except OSError as problem:
+        if problem.errno == errno.ENODATA:
+            return None
+        raise
+
+
+def fade_daemon():
+    try:
+        model = supported_model()
+    except Failure as problem:
+        say(str(problem))
+        return 0  # nothing to do on an untested laptop; don't make systemd retry
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *unused: stopping.append(True))
+    signal.signal(signal.SIGINT, lambda *unused: stopping.append(True))
+    if not (LED / "brightness_hw_changed").exists():
+        raise Failure(f"{LED} has no brightness_hw_changed; is the asus-wmi driver loaded?")
+    load_acpi_call()  # stays loaded while the daemon runs, so a fade starts quickly
+    ec = EC(model)
+    top = len(model["level_duty"]) - 1
+    key = os.open(LED / "brightness_hw_changed", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        with locked():
+            fade_clean(ec, model)
+        pressed_level(key)  # forget any press from before we started
+        watcher = select.poll()
+        watcher.register(key, select.POLLPRI | select.POLLERR)
+
+        def valid(level):
+            return level if level is not None and 0 <= level <= top else None
+
+        def next_level():
+            return valid(pressed_level(key)) if watcher.poll(0) else None
+
+        say("Ready: Fn+F4 level changes will fade.")
+        while not stopping:
+            if not watcher.poll(1000):
+                continue
+            pressed_at = time.monotonic()
+            level = valid(pressed_level(key))
+            if level is None:
+                continue
+            # Fn+F4 steps one level up and wraps from the top back to off, so
+            # the light was one level below (or at the top when it is now off).
+            before = top if level == 0 else level - 1
+            with locked():
+                line = fade_to(ec, model, level, model["level_duty"][before], next_level,
+                               should_stop=lambda: bool(stopping), pressed_at=pressed_at)
+            if line:
+                say(line)
+    finally:
+        os.close(key)
+    return 0
+
+
+# --- Measuring the fade on a laptop ------------------------------------------
+
+def set_level(level):
+    (LED / "brightness").write_text(f"{level}\n")
+
+
+def calibrate(curve, duties):
+    """Find each level's step on both halves of a measured {step: duty} cycle."""
+    first_peak = max(range(1, 91), key=lambda step: curve.get(step, -1))
+    last_peak = max(range(91, CYCLE), key=lambda step: curve.get(step, -1))
+
+    def closest(low, high, duty):
+        known = [step for step in range(low, high + 1) if step in curve]
+        if not known:
+            return None
+        return min(known, key=lambda step: (abs(curve[step] - duty), step))
+
+    rise = (0,) + tuple(closest(1, first_peak, duty) for duty in duties[1:])
+    fall = (CYCLE,) + tuple(closest(last_peak, CYCLE - 1, duty) for duty in duties[1:])
+    return rise, fall
+
+
+def probe_fade(ec, model):
+    bit = model["pulse_bit"]
+    if ec.read(model["flags"]) or ec.read(model["phase"]):
+        raise Failure("Turn breathing off first (kbd-breathe off), then run this again.")
+    duty = lambda: light_output(ec, model)
+    original = ec.read(model["level"])
+    say(f"Probing {model['name']}. The keyboard light changes for about 25 seconds.")
+    try:
+        say("\n1) Brightness at each level")
+        for level in range(len(model["level_duty"])):
+            set_level(level)
+            time.sleep(0.4)
+            say(f"   level {level}: brightness {duty():3d} (expected {model['level_duty'][level]}); "
+                f"pin mode {ec.read(model['pin_mode']):#04x}, PWM duty {ec.read(model['duty'])}")
+
+        say("\n2) How fast the EC jumps to a new level (a fade has to start before this)")
+        for old, new in ((1, 2), (3, 0), (0, 1)):
+            set_level(old)
+            time.sleep(0.4)
+            before = duty()
+            begin = time.monotonic()
+            set_level(new)
+            written = time.monotonic() - begin
+            changed = None
+            while time.monotonic() - begin < 1.0:
+                if duty() != before:
+                    changed = time.monotonic() - begin
+                    break
+            jump = f"{changed * 1000:.1f} ms" if changed is not None else "not within 1 s"
+            say(f"   {old} -> {new}: kernel write took {written * 1000:.1f} ms, "
+                f"light jumped after {jump}")
+
+        say("\n3) The breathing cycle (one full cycle, about 9 s)")
+        set_level(original)
+        time.sleep(0.4)
+        curve = {}
+        FADE_MARK.touch(mode=0o600)
+        ec.write(model["flags"], bit)
+        try:
+            highest, end = 0, time.monotonic() + 11
+            while time.monotonic() < end:
+                phase = ec.read(model["phase"])
+                value = ec.read(model["duty"])  # breathing always runs the pin as PWM
+                if ec.read(model["phase"]) != phase:
+                    continue  # a step happened between the reads
+                curve[phase] = value
+                highest = max(highest, phase)
+                if highest > 170 and phase < 10:
+                    break
+        finally:
+            end_fade(ec, model)
+        rise, fall = calibrate(curve, model["level_duty"])
+        say(f"   measured fade_rise {rise}   (in use {model['fade_rise']})")
+        say(f"   measured fade_fall {fall}   (in use {model['fade_fall']})")
+        say(f"   {len(curve)} of {CYCLE} steps sampled")
+
+        say("\n4) Live fades (the level changes while the fade runs)")
+        for old, new in ((1, 2), (3, 0)):
+            set_level(old)
+            time.sleep(0.4)
+            seen = []
+            line = fade_to(ec, model, new, model["level_duty"][old],
+                           on_locked=lambda: set_level(new), trace=seen.append)
+            right_after = duty()
+            time.sleep(0.4)
+            say(f"   {line}")
+            ramp = [value for i, value in enumerate(seen) if i == 0 or value != seen[i - 1]]
+            say(f"   brightness during the fade: {' '.join(map(str, ramp))}")
+            say(f"   after: level {ec.read(model['level'])}, brightness {right_after} at once, "
+                f"{duty()} 0.4 s later (expected {model['level_duty'][new]})")
+    finally:
+        if ec.read(model["flags"]) & bit:
+            end_fade(ec, model)
+        set_level(original)
+    say(f"\nDone. The keyboard is back at level {original}.")
+
+
+# --- Command line ------------------------------------------------------------
+
+ROOT_COMMANDS = ("start", "stop", "probe-fade", "fade-daemon", "fade-clean")
+
+
 def main():
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     command = sys.argv[1] if len(sys.argv) == 2 else ""
@@ -200,15 +531,20 @@ def main():
         return 0
     if command == "status":
         return status()
-    if command not in ("start", "stop"):
-        say(f"Unknown command: {command}. Use start, stop or status.")
+    if command not in ROOT_COMMANDS:
+        say(f"Unknown command: {command}. Use one of: status, {', '.join(ROOT_COMMANDS)}.")
         return 2
     if os.geteuid() != 0:
-        say("This needs root. Use `kbd-breathe on` / `kbd-breathe off` instead.")
+        say("This needs root. Use `kbd-breathe on` / `kbd-breathe off` for breathing.")
         return 1
+    if command == "fade-daemon":
+        return fade_daemon()
+    if command == "fade-clean" and not FADE_MARK.exists():
+        return 0
     model = supported_model()
+    action = {"start": start, "stop": stop, "probe-fade": probe_fade, "fade-clean": fade_clean}
     with locked(), acpi_bridge():
-        (start if command == "start" else stop)(EC(model), model)
+        action[command](EC(model), model)
     return 0
 
 

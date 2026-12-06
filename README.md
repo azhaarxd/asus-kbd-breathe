@@ -5,7 +5,7 @@
 You know the slow glow your keyboard does when the laptop starts up or shuts down? That animation is built into the laptop. Normally you can't turn it on yourself. This tool lets you switch it on and off whenever you like, with one command or one button.
 
 - It's the real firmware effect, not a script blinking the light. It's smooth and uses no CPU.
-- **Fn+F4 still works as usual** to change the brightness level.
+- **Fn+F4 still works as usual** to change the brightness level, and it can **fade** smoothly between levels instead of jumping ([optional](#smooth-fnf4-fades-optional)).
 - One full breath takes about 9 seconds.
 - It switches itself off when the laptop sleeps or shuts down, so the normal startup and shutdown glow is untouched.
 
@@ -108,6 +108,32 @@ Make a shortcut or panel button that runs the command `kbd-breathe`. For example
 
 ---
 
+## Smooth Fn+F4 fades (optional)
+
+Normally each Fn+F4 press makes the keyboard light **jump** to the next level. With fades switched on, it **glides** there instead: off → dim → medium → bright fades up, and bright → off fades out. It uses the same firmware glow as the startup animation, so it looks just as smooth.
+
+**Switch it on** (once; it stays on after a reboot):
+
+```sh
+sudo systemctl enable --now asus-kbd-fade
+```
+
+**Switch it off:**
+
+```sh
+sudo systemctl disable --now asus-kbd-fade
+```
+
+Good to know:
+
+- Each level step takes about 0.75 s, so bright → off takes about 2 s. The firmware sets that speed.
+- Press Fn+F4 again during a fade and it simply turns toward the new level from where it is.
+- While breathing is on, Fn+F4 presses don't fade (the breathing keeps going). Turn breathing off and the light settles at the level you picked.
+- To see what it's doing: `journalctl -u asus-kbd-fade -f`, then press Fn+F4.
+- Want to check it on your laptop first? `sudo /usr/local/libexec/asus-kbd-breathe probe-fade` measures the timing and the glow curve (about 25 s; the light changes during it, then goes back to how it was).
+
+---
+
 ## Windows users
 
 **Short answer: there is an experimental Windows path — the safe way, with no security toggles — but it hasn't been verified on a real Windows machine yet. See [windows/README.md](windows/README.md).**
@@ -162,6 +188,7 @@ For the curious and for developers.
 - The laptop's ACPI tables provide `\_SB.PC00.LPCB.EC0.RRAM` / `WRAM` methods that read and write EC RAM. The `acpi_call` kernel module lets root call them.
 - `asus-kbd-breathe start` checks that the flags byte and phase are idle (0). It then sets bit 3 and confirms that the phase counter is moving. `stop` clears bit 3, leaves any other bits alone, and waits for the firmware to return to the normal level.
 - A systemd service (`asus-kbd-breathe.service`) runs the helper as root. It's stopped automatically before sleep and shutdown. A polkit rule lets the person at the laptop start and stop **only this service**, without a password. That's how `kbd-breathe` and panel buttons work without `sudo`.
+- **Fades.** Fn+F4 is handled by the kernel (`asus-wmi`), which writes the new level to `0x9042`; the EC then sets the light to 0, 85, 168 or 255. (The light is on EC pin A6: 85 and 168 run it as PWM with the duty at `0x1808`, while off and full switch it to a plain on/off output, pin mode `0x1616` = `0x40`, data bit 6 of `0x1601`.) The EC skips that step while breathing bit 3 is set, and the breathing curve passes through every brightness. So `asus-kbd-fade.service` waits for the kernel's key-press event (`brightness_hw_changed`), puts the phase counter at the old level's spot on the curve (rising half for brighter, falling half for darker), sets bit 3, and clears it again the moment the curve reaches the new level's brightness. It never writes the level or the PWM itself, so the kernel and the EC still agree on the level.
 - On this board the EC isn't on the legacy 0x62/0x66 ports — `RRAM`/`WRAM` drive a memory‑mapped mailbox at physical `0xFE0D0700` (`CDT2`=addr low, `CDT1`=addr high, `CDT3`=data, `CMD1`=0x80 read / 0x81 write, `ESEM`=0x0F doorbell, result in `EDA1`). The Windows module in [`windows/`](windows/) replays that same mailbox handshake through PawnIO. See [windows/README.md](windows/README.md).
 
 Files installed:
@@ -172,6 +199,8 @@ Files installed:
 | `/usr/local/bin/kbd-breathe` | The command you use |
 | `/etc/systemd/system/asus-kbd-breathe.service` | The service |
 | `/etc/polkit-1/rules.d/50-asus-kbd-breathe.rules` | Allows starting and stopping the service without a password |
+| `/etc/systemd/system/asus-kbd-fade.service` | The optional Fn+F4 fade service (off until you enable it) |
+| `/usr/lib/systemd/system-sleep/asus-kbd-fade` | Lets a running fade finish before the laptop sleeps |
 
 ## Add your laptop
 

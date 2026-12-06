@@ -1,0 +1,17 @@
+[Unit]
+Description=Fade the ASUS keyboard light when Fn+F4 changes its level
+Documentation=https://github.com/azhaarxd/asus-kbd-breathe
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/asus-kbd-breathe fade-daemon
+# If the service stops in the middle of a fade, finish it off cleanly.
+ExecStopPost=/usr/bin/python3 -IB /usr/local/libexec/asus-kbd-breathe fade-clean
+Restart=on-failure
+RestartSec=5
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

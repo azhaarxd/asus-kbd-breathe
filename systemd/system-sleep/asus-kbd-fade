@@ -1,0 +1,6 @@
+#!/bin/sh
+# systemd runs this before and after sleep. Before sleep, wait for an Fn+F4
+# fade that is still running to finish, so the light isn't left mid-fade.
+[ "$1" = pre ] || exit 0
+[ -e /run/asus-kbd-fade.active ] || exit 0
+exec /usr/bin/python3 -IB /usr/local/libexec/asus-kbd-breathe fade-clean
